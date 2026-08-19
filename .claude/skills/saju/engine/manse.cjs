@@ -19,7 +19,7 @@
      음력 | --lunar                          음력 입력
      윤달 | --leap                           음력 윤달
      --json                                  JSON 출력
-     [경도 보정 — 기본 ON: 서울 −32분]
+     [경도 기반 시간 보정 — 기본 ON: 서울 −32분]
      서울|부산|대구|… (도시명)               출생지 경도로 보정
      경도127.0 | --lon=127.0                  경도 직접 지정
      표준시 | --no-lon                        보정 끄기(시계 시각 그대로)
@@ -41,10 +41,10 @@ const SD = globalThis.SajuDoctor;
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
-// ---------- 경도(진태양시) 보정 ----------
-// 한국 표준시(KST)는 동경 135°(일본 아카시) 기준인데, 한국 실제 위치는 약 127°라
-// 진태양시가 시계보다 늦다. 보정(분) = (실제경도 − 135) × 4분/도. 서울이면 약 −32분.
-// 절기·일진은 그대로, 오직 "시각"만 보정되어 시지/시간(천간) 경계가 정확해진다.
+// ---------- 경도 기반 시간 보정 ----------
+// 한국 표준시(KST)는 동경 135° 기준이므로 출생지 경도 차이를 분 단위로 보정한다.
+// 보정(분) = (실제경도 − 135) × 4분/도. 서울이면 약 −32분.
+// 이 값은 균시차를 포함한 천문학적 진태양시가 아니라 경도 기반 보정값이다.
 const KST_MERIDIAN = 135;
 const CITY_LON = {
   '서울': 126.98, '인천': 126.70, '수원': 127.03, '춘천': 127.73, '강릉': 128.90,
@@ -101,29 +101,38 @@ function fail(msg) {
 
 const a = parse(process.argv);
 if (!a.year || !a.month || !a.day) fail('생년월일(YYYY-MM-DD)이 필요해.');
+if (a.isLeap && !a.isLunar) fail('윤달은 음력 입력과 함께 사용해야 해.');
 if (!a.gender) a.gender = '남'; // 미상 시 가정(아래 경고)
 if (a.hour == null) { a.hour = 12; a.minute = 0; } // 시 미상 → 정오 가정
 
-// ---------- 진태양시 보정 적용 ----------
-// 입력(양/음력)을 양력 시각으로 환산한 뒤 경도 오프셋(분)만큼 시프트해서 계산한다.
-// 보정은 "시각"에만 적용 — 절기/일진 계산은 보정된 양력 시각 기준으로 자연스럽게 따라간다.
+// ---------- 입력 날짜를 양력으로 정규화 ----------
+// lunar-javascript는 윤달을 음수 월로 표현한다(예: 2020년 윤4월 → -4).
+let sy = a.year, sm = a.month, sd = a.day, sh = a.hour, smin = a.minute;
+if (a.isLunar) {
+  try {
+    const lunarMonth = a.isLeap ? -a.month : a.month;
+    const s = Lunar.fromYmdHms(a.year, lunarMonth, a.day, a.hour, a.minute, 0).getSolar();
+    sy = s.getYear(); sm = s.getMonth(); sd = s.getDay(); sh = s.getHour(); smin = s.getMinute();
+  } catch (e) {
+    fail('음력 날짜 변환 실패: ' + (e && e.message ? e.message : e));
+  }
+}
+a.solarBefore = { year: sy, month: sm, day: sd, hour: sh, minute: smin };
+
+// ---------- 경도 기반 시간 보정 적용 ----------
 a.offsetMin = 0;
-let calcInput = { year: a.year, month: a.month, day: a.day, hour: a.hour, minute: a.minute, isLunar: a.isLunar };
+let calcInput = { ...a.solarBefore, isLunar: false };
 if (!a.lonOff) {
   if (a.lon == null) { a.lon = DEFAULT_LON; a.lonLabel = `서울(기본) ${DEFAULT_LON}°E`; }
   a.offsetMin = lonOffsetMin(a.lon);
-  // 1) 입력 → 양력 분해
-  let sy = a.year, sm = a.month, sd = a.day, sh = a.hour, smin = a.minute;
-  if (a.isLunar) {
-    const s = Lunar.fromYmdHms(a.year, a.month, a.day, a.hour, a.minute, 0).getSolar();
-    sy = s.getYear(); sm = s.getMonth(); sd = s.getDay(); sh = s.getHour(); smin = s.getMinute();
-  }
-  a.solarBefore = { year: sy, month: sm, day: sd, hour: sh, minute: smin };
-  // 2) 분 시프트(날짜 넘김 자동 처리)
-  const d = new Date(sy, sm - 1, sd, sh, smin + a.offsetMin, 0);
-  a.solarAfter = { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes() };
+  // UTC 연산을 사용해 실행 머신의 로컬 타임존/DST 영향을 받지 않도록 한다.
+  const d = new Date(Date.UTC(sy, sm - 1, sd, sh, smin + a.offsetMin, 0));
+  a.solarAfter = {
+    year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
+    hour: d.getUTCHours(), minute: d.getUTCMinutes()
+  };
   a.dateShifted = (a.solarAfter.day !== sd || a.solarAfter.month !== sm || a.solarAfter.year !== sy);
-  calcInput = { ...a.solarAfter, isLunar: false }; // 보정된 양력으로 계산
+  calcInput = { ...a.solarAfter, isLunar: false };
 }
 
 let result;
@@ -131,7 +140,7 @@ try {
   result = SD.analyze({
     year: calcInput.year, month: calcInput.month, day: calcInput.day,
     hour: calcInput.hour, minute: calcInput.minute,
-    gender: a.gender, isLunar: calcInput.isLunar, isLeap: a.isLeap
+    gender: a.gender, isLunar: false, isLeap: false
   });
   SD.enrichManse(result);
 } catch (e) {
@@ -214,13 +223,14 @@ if (!a.genderGiven) warns.push('성별 미입력 → 남자로 가정함 (의사
 
 const lines = [];
 lines.push('═══ 명식 계산 결과 (이 데이터에 근거해서만 답글 작성) ═══');
-lines.push(`[입력] ${a.isLunar ? '음력' : '양력'} ${a.year}-${pad2(a.month)}-${pad2(a.day)} ${a.hourGiven ? pad2(a.hour)+':'+pad2(a.minute) : '(시 미상)'} / ${a.gender}`);
+const calendarLabel = a.isLunar ? `음력${a.isLeap ? '(윤달)' : ''}` : '양력';
+lines.push(`[입력] ${calendarLabel} ${a.year}-${pad2(a.month)}-${pad2(a.day)} ${a.hourGiven ? pad2(a.hour)+':'+pad2(a.minute) : '(시 미상)'} / ${a.gender}`);
 if (a.lonOff) {
-  lines.push('[진태양시 보정] 끄짐(표준시 그대로) — 시지 경계가 시계 시각 기준');
+  lines.push('[경도 시간 보정] 꺼짐(표준시 그대로) — 시지 경계가 시계 시각 기준');
 } else if (a.offsetMin !== 0) {
   const b = a.solarBefore, c = a.solarAfter;
   const shift = a.dateShifted ? `, ${c.year}-${pad2(c.month)}-${pad2(c.day)}로 날짜 넘어감` : '';
-  lines.push(`[진태양시 보정] ${a.lonLabel} → ${a.offsetMin}분 적용  (계산시각 ${pad2(b.hour)}:${pad2(b.minute)} → ${pad2(c.hour)}:${pad2(c.minute)}${shift})`);
+  lines.push(`[경도 시간 보정] ${a.lonLabel} → ${a.offsetMin}분 적용  (계산시각 ${pad2(b.hour)}:${pad2(b.minute)} → ${pad2(c.hour)}:${pad2(c.minute)}${shift})`);
 }
 lines.push('');
 lines.push(SD.toPromptContext(result));
